@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import bisect
 import enum
 import importlib
 import importlib.util
@@ -187,9 +188,11 @@ def _collect_weight_blocks(model):
         )
         weight_addr_set.add(weight.data_ptr())
 
-    import torch
-
-    memory_snapshot = torch.cuda.memory.memory_snapshot()
+    memory_snapshot = _allocator_snapshot(
+        device_type=next(model.parameters()).device.type
+    )
+    if memory_snapshot is None:
+        return weight_mr_dict, _weight_spans(weight_mr_dict)
     weight_blocks_for_reg_mr = []
     # Blocks in each segment have continuous physical addresses,
     # so they can be merged for memory registration.
@@ -217,4 +220,50 @@ def _collect_weight_blocks(model):
                         current_weight_block = (address, size)
         if current_weight_block is not None:
             weight_blocks_for_reg_mr.append(current_weight_block)
+    # A weight outside every registered block would only fail when a peer writes it.
+    if not _blocks_cover(
+        blocks=weight_blocks_for_reg_mr, weight_mr_dict=weight_mr_dict
+    ):
+        return weight_mr_dict, _weight_spans(weight_mr_dict)
     return weight_mr_dict, weight_blocks_for_reg_mr
+
+
+def _allocator_snapshot(*, device_type: str):
+    # The caching allocator that holds the weights knows which of its blocks are contiguous.
+    import torch
+
+    if device_type == "cuda":
+        return torch.cuda.memory.memory_snapshot()
+    if device_type == "xpu":
+        return torch.xpu.memory.memory_snapshot()
+    return None
+
+
+def _weight_spans(weight_mr_dict):
+    # (address, nbytes) of every weight, sorted, touching or overlapping spans merged.
+    spans = sorted(
+        {
+            (address, numel * element_size)
+            for address, numel, element_size in weight_mr_dict.values()
+        }
+    )
+    merged = []
+    for address, size in spans:
+        if merged and address <= merged[-1][0] + merged[-1][1]:
+            start, prev_size = merged[-1]
+            merged[-1] = (start, max(prev_size, address + size - start))
+        else:
+            merged.append((address, size))
+    return merged
+
+
+def _blocks_cover(*, blocks, weight_mr_dict) -> bool:
+    if not blocks:
+        return False
+    blocks = sorted(blocks)
+    starts = [start for start, _ in blocks]
+    for address, numel, element_size in weight_mr_dict.values():
+        i = bisect.bisect_right(starts, address) - 1
+        if i < 0 or address + numel * element_size > blocks[i][0] + blocks[i][1]:
+            return False
+    return True
