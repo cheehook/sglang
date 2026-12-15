@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -119,21 +119,17 @@ class TestRemoteInstanceTransferEngineRole(CustomTestCase):
                 self.assertEqual(queried, [("http://127.0.0.1:30000", 1, role)])
 
 
-def _fake_model(*, device_type, weights):
+def _fake_model(*, weights):
     # What _collect_weight_blocks reads from each parameter, on a device this host need not have.
     params = {
         name: SimpleNamespace(
-            device=torch.device(device_type),
             data_ptr=lambda address=address: address,
             numel=lambda numel=numel: numel,
             element_size=lambda element_size=element_size: element_size,
         )
         for name, (address, numel, element_size) in weights.items()
     }
-    return SimpleNamespace(
-        named_parameters=lambda: iter(params.items()),
-        parameters=lambda: iter(params.values()),
-    )
+    return SimpleNamespace(named_parameters=lambda: iter(params.items()))
 
 
 def _allocator_snapshot(*blocks):
@@ -147,51 +143,42 @@ def _allocator_snapshot(*blocks):
     ]
 
 
+def _device_module(*blocks):
+    return SimpleNamespace(
+        memory_snapshot=Mock(return_value=_allocator_snapshot(*blocks))
+    )
+
+
 class TestCollectWeightBlocks(CustomTestCase):
-    def test_xpu_weights_use_the_xpu_allocator_snapshot(self):
-        """Weights on an Intel GPU must be found through the XPU allocator, not the CUDA one."""
-        model = _fake_model(device_type="xpu", weights={"w": (0x2000, 64, 2)})
+    def test_snapshot_comes_from_the_platform_device_module(self):
+        """On a non-CUDA engine (e.g. Intel XPU) the weight blocks must come from that device's allocator, not torch.cuda."""
+        model = _fake_model(weights={"w0": (0x1000, 256, 2), "w1": (0x1200, 128, 2)})
+        device_module = _device_module((0x1000, 512), (0x1200, 512))
         with (
-            patch.object(
-                torch.xpu.memory,
-                "memory_snapshot",
-                return_value=_allocator_snapshot((0x2000, 512)),
-            ) as xpu_snapshot,
+            patch(
+                "sglang.srt.utils.device.get_device_module", return_value=device_module
+            ),
             patch.object(torch.cuda.memory, "memory_snapshot") as cuda_snapshot,
         ):
             _, blocks = _collect_weight_blocks(model)
-        xpu_snapshot.assert_called_once()
+        device_module.memory_snapshot.assert_called_once()
         cuda_snapshot.assert_not_called()
-        self.assertEqual(blocks, [(0x2000, 512)])
-
-    def test_cuda_weights_merge_contiguous_allocator_blocks(self):
-        model = _fake_model(
-            device_type="cuda", weights={"w0": (0x1000, 256, 2), "w1": (0x1200, 128, 2)}
-        )
-        with patch.object(
-            torch.cuda.memory,
-            "memory_snapshot",
-            return_value=_allocator_snapshot((0x1000, 512), (0x1200, 512)),
-        ):
-            _, blocks = _collect_weight_blocks(model)
         self.assertEqual(blocks, [(0x1000, 1024)])
 
     def test_snapshot_missing_a_weight_falls_back_to_weight_spans(self):
-        model = _fake_model(
-            device_type="cuda", weights={"w0": (0x1000, 256, 2), "w1": (0x9000, 128, 2)}
-        )
-        with patch.object(
-            torch.cuda.memory,
-            "memory_snapshot",
-            return_value=_allocator_snapshot((0x1000, 512)),
+        model = _fake_model(weights={"w0": (0x1000, 256, 2), "w1": (0x9000, 128, 2)})
+        with patch(
+            "sglang.srt.utils.device.get_device_module",
+            return_value=_device_module((0x1000, 512)),
         ):
             weight_mr_dict, blocks = _collect_weight_blocks(model)
         self.assertEqual(blocks, [(0x1000, 512), (0x9000, 256)])
         self.assertTrue(_blocks_cover(blocks=blocks, weight_mr_dict=weight_mr_dict))
 
-    def test_device_without_allocator_snapshot_registers_every_weight(self):
+    def test_no_accelerator_registers_every_weight(self):
         model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 2))
-        weight_mr_dict, blocks = _collect_weight_blocks(model)
+        with patch("sglang.srt.utils.device.get_device_module", return_value=torch.cpu):
+            weight_mr_dict, blocks = _collect_weight_blocks(model)
         self.assertEqual(len(weight_mr_dict), 4)
         self.assertTrue(_blocks_cover(blocks=blocks, weight_mr_dict=weight_mr_dict))
 

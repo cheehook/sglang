@@ -188,9 +188,7 @@ def _collect_weight_blocks(model):
         )
         weight_addr_set.add(weight.data_ptr())
 
-    memory_snapshot = _allocator_snapshot(
-        device_type=next(model.parameters()).device.type
-    )
+    memory_snapshot = _allocator_snapshot()
     if memory_snapshot is None:
         return weight_mr_dict, _weight_spans(weight_mr_dict)
     weight_blocks_for_reg_mr = []
@@ -228,15 +226,17 @@ def _collect_weight_blocks(model):
     return weight_mr_dict, weight_blocks_for_reg_mr
 
 
-def _allocator_snapshot(*, device_type: str):
-    # The caching allocator that holds the weights knows which of its blocks are contiguous.
+def _allocator_snapshot():
+    # The device's caching allocator knows which of its blocks are contiguous;
+    # torch.cpu (no accelerator) has none.
     import torch
 
-    if device_type == "cuda":
-        return torch.cuda.memory.memory_snapshot()
-    if device_type == "xpu":
-        return torch.xpu.memory.memory_snapshot()
-    return None
+    from sglang.srt.utils.device import get_device_module
+
+    device_module = get_device_module()
+    if device_module is torch.cpu:
+        return None
+    return device_module.memory_snapshot()
 
 
 def _weight_spans(weight_mr_dict):
